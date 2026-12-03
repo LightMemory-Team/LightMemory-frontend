@@ -18,6 +18,7 @@ class UserProfile {
   final String? region; // north／central／south，沒填是 null
   final String? emergencyContactName;
   final String? emergencyContactPhone;
+  final String? avatarUrl; // Firebase Storage 頭像公開網址，未設定是 null
 
   const UserProfile({
     required this.username,
@@ -27,7 +28,21 @@ class UserProfile {
     required this.region,
     required this.emergencyContactName,
     required this.emergencyContactPhone,
+    this.avatarUrl,
   });
+
+  UserProfile copyWith({String? avatarUrl, bool clearAvatarUrl = false}) {
+    return UserProfile(
+      username: username,
+      nickname: nickname,
+      birthDate: birthDate,
+      gender: gender,
+      region: region,
+      emergencyContactName: emergencyContactName,
+      emergencyContactPhone: emergencyContactPhone,
+      avatarUrl: clearAvatarUrl ? null : (avatarUrl ?? this.avatarUrl),
+    );
+  }
 
   /// 頭像區的大字：有暱稱用暱稱，沒有就用帳號
   String get displayName => nickname.isNotEmpty ? nickname : username;
@@ -58,6 +73,7 @@ class UserProfile {
       region: json['region'] as String?,
       emergencyContactName: _blankToNull(json['emergency_contact_name']),
       emergencyContactPhone: _blankToNull(json['emergency_contact_phone']),
+      avatarUrl: _blankToNull(json['avatar_url']),
     );
   }
 
