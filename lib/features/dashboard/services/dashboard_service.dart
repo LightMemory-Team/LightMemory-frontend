@@ -1,0 +1,64 @@
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../../../core/constants/api_constants.dart';
+import '../../../core/network/auth_headers.dart';
+import '../models/dashboard_models.dart';
+
+/// 健康儀表板的資料來源，對應後端「儀表板與週報表 API 規格書」。
+///
+/// 沒登入或 token 無效（401）時丟出 [NotLoggedInException]，畫面收到後導回登入。
+class DashboardService {
+  static const String _baseUrl = '${ApiConstants.serverUrl}/api/dashboard/';
+
+  /// 週報每次打開後端都會呼叫 OpenAI，會慢 1～2 秒，逾時抓寬一點
+  static const Duration _timeout = Duration(seconds: 20);
+
+  /// 送出 GET，回傳後端的整包 `{success, data, error}`。
+  Future<Map<String, dynamic>> _get(String path) async {
+    final response = await http
+        .get(Uri.parse('$_baseUrl$path'), headers: await authHeaders())
+        .timeout(_timeout);
+
+    if (response.statusCode == 401) {
+      throw const NotLoggedInException();
+    }
+
+    Map<String, dynamic> json;
+    try {
+      json =
+          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    } catch (_) {
+      throw Exception('伺服器回應格式錯誤（${response.statusCode}）');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final error = json['error'];
+      if (error is Map && error['message'] != null) {
+        throw Exception(error['message'] as String);
+      }
+      throw Exception('發生錯誤（${response.statusCode}）');
+    }
+    return json;
+  }
+
+  /// 儀表板首頁：狀態卡片＋雷達圖（六項能力各自判斷有沒有解鎖）
+  Future<DashboardOverview> getOverview() async {
+    final json = await _get('');
+    if (json['success'] != true) {
+      final error = json['error'] as Map<String, dynamic>?;
+      throw Exception(error?['message'] ?? '儀表板資料讀取失敗');
+    }
+    return DashboardOverview.fromApi(
+      data: json['data'] as Map<String, dynamic>? ?? {},
+    );
+  }
+
+  /// 週報表：上一個完整的週（週一到週日）
+  Future<WeeklyReport> getWeeklyReport() async {
+    final json = await _get('weekly-report/');
+    if (json['success'] != true) {
+      final error = json['error'] as Map<String, dynamic>?;
+      throw Exception(error?['message'] ?? '週報表資料讀取失敗');
+    }
+    return WeeklyReport.fromJson(json['data'] as Map<String, dynamic>);
+  }
+}
