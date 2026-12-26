@@ -1,8 +1,8 @@
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../app_settings.dart';
 import '../../../core/network/auth_headers.dart';
+import '../../../core/network/error_message.dart';
 import '../../../core/services/token_storage.dart';
 import '../../../screens/main_screen.dart';
 import '../../../screens/notification_screen.dart';
@@ -13,7 +13,6 @@ import '../../dashboard/pages/weekly_report_page.dart';
 import '../../dashboard/widgets/dashboard_palette.dart';
 import '../models/user_profile.dart';
 import '../models/user_stats.dart';
-import '../services/avatar_storage.dart';
 import '../services/profile_service.dart';
 import 'edit_profile_page.dart';
 import '../../rewards/pages/achievements_page.dart';
@@ -35,13 +34,38 @@ class _ProfilePageState extends State<ProfilePage> {
   final ImagePicker _picker = ImagePicker();
   UserProfile? _profile;
   UserStats? _stats; // 連續天數火苗；讀不到時是 null，不顯示卡片
-  Uint8List? _avatar; // 頭像圖片內容，沒設定是 null
   bool _isLoading = true;
+  bool _isUpdatingAvatar = false;
+  int _avatarVersion = 0; // 換新頭像時遞增，避免同網址被快取住
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  void _showSnackBar(String message) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            message,
+            style: TextStyle(fontSize: AppSettings.scaleFont(16)),
+          ),
+        ),
+      );
+  }
+
+  /// 沒登入或 token 無效：清掉 token，交給 AuthGate 走登入流程
+  Future<void> _handleNotLoggedIn() async {
+    await TokenStorage.clear();
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const AuthGate()),
+      (route) => false,
+    );
   }
 
   Future<void> _load() async {
@@ -55,18 +79,8 @@ class _ProfilePageState extends State<ProfilePage> {
         _profile = profile;
         _isLoading = false;
       });
-      // 會員資料先顯示，頭像讀好再補上
-      final avatar = await _loadAvatar(profile.username);
-      if (!mounted) return;
-      setState(() => _avatar = avatar);
     } on NotLoggedInException {
-      // 沒登入或 token 無效：清掉 token，交給 AuthGate 走登入流程
-      await TokenStorage.clear();
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const AuthGate()),
-        (route) => false,
-      );
+      await _handleNotLoggedIn();
     } catch (e) {
       debugPrint('會員資料讀取失敗：$e');
       if (!mounted) return;
@@ -87,18 +101,10 @@ class _ProfilePageState extends State<ProfilePage> {
     }
   }
 
-  /// 頭像讀不到不影響會員資料，直接用預設圖示
-  Future<Uint8List?> _loadAvatar(String username) async {
-    try {
-      return await AvatarStorage.load(username);
-    } catch (e) {
-      debugPrint('頭像讀取失敗：$e');
-      return null;
-    }
-  }
-
   Future<void> _changeAvatar(UserProfile profile) async {
+    if (_isUpdatingAvatar) return;
     final palette = DashboardPalette.current();
+    final hasAvatar = profile.avatarUrl != null && profile.avatarUrl!.isNotEmpty;
     final action = await showModalBottomSheet<_AvatarAction>(
       context: context,
       backgroundColor: palette.card,
@@ -137,7 +143,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   '從相簿選擇',
                 ),
                 option(_AvatarAction.camera, Icons.photo_camera_outlined, '拍照'),
-                if (_avatar != null)
+                if (hasAvatar)
                   option(_AvatarAction.remove, Icons.delete_outline, '移除頭像'),
               ],
             ),
@@ -147,15 +153,33 @@ class _ProfilePageState extends State<ProfilePage> {
     );
     if (action == null || !mounted) return;
 
-    try {
-      if (action == _AvatarAction.remove) {
-        await AvatarStorage.remove(profile.username);
+    if (action == _AvatarAction.remove) {
+      setState(() => _isUpdatingAvatar = true);
+      try {
+        final oldUrl = profile.avatarUrl;
+        await _service.deleteAvatar();
+        if (oldUrl != null) await NetworkImage(oldUrl).evict();
         if (!mounted) return;
-        setState(() => _avatar = null);
-        return;
+        setState(() {
+          _profile = (_profile ?? profile).copyWith(clearAvatarUrl: true);
+        });
+        _showSnackBar('已移除頭像');
+      } on NotLoggedInException {
+        await _handleNotLoggedIn();
+      } catch (e) {
+        debugPrint('移除頭像失敗：$e');
+        if (!mounted) return;
+        _showSnackBar(friendlyErrorMessage(e, fallback: '頭像移除失敗，請稍後再試'));
+      } finally {
+        if (mounted) setState(() => _isUpdatingAvatar = false);
       }
-      // 頭像只顯示成小圓圈，先縮小再存，避免照片太大
-      final picked = await _picker.pickImage(
+      return;
+    }
+
+    // 頭像只顯示成小圓圈，先縮小再上傳，避免超過後端 2MB 上限
+    XFile? picked;
+    try {
+      picked = await _picker.pickImage(
         source: action == _AvatarAction.camera
             ? ImageSource.camera
             : ImageSource.gallery,
@@ -163,22 +187,35 @@ class _ProfilePageState extends State<ProfilePage> {
         maxHeight: 512,
         imageQuality: 85,
       );
-      if (picked == null) return;
-      final saved = await AvatarStorage.save(profile.username, picked);
-      if (!mounted) return;
-      setState(() => _avatar = saved);
     } catch (e) {
       // 最常見的是使用者沒給相機／相簿權限
-      debugPrint('更換頭像失敗：$e');
+      debugPrint('開啟相機或相簿失敗：$e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '沒辦法開啟相機或相簿，請到手機的「設定」允許使用後再試一次',
-            style: TextStyle(fontSize: AppSettings.scaleFont(16)),
-          ),
-        ),
-      );
+      _showSnackBar('沒辦法開啟相機或相簿，請到手機的「設定」允許使用後再試一次');
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    setState(() => _isUpdatingAvatar = true);
+    try {
+      final oldUrl = profile.avatarUrl;
+      final newUrl = await _service.uploadAvatar(picked);
+      if (oldUrl != null) await NetworkImage(oldUrl).evict();
+      await NetworkImage(newUrl).evict();
+      if (!mounted) return;
+      setState(() {
+        _profile = (_profile ?? profile).copyWith(avatarUrl: newUrl);
+        _avatarVersion++;
+      });
+      _showSnackBar('頭像已更新');
+    } on NotLoggedInException {
+      await _handleNotLoggedIn();
+    } catch (e) {
+      debugPrint('上傳頭像失敗：$e');
+      if (!mounted) return;
+      _showSnackBar(friendlyErrorMessage(e, fallback: '頭像上傳失敗，請稍後再試'));
+    } finally {
+      if (mounted) setState(() => _isUpdatingAvatar = false);
     }
   }
 
@@ -248,10 +285,12 @@ class _ProfilePageState extends State<ProfilePage> {
               children: [
                 _Header(
                   profile: profile,
-                  avatar: _avatar,
+                  avatarUrl: profile?.avatarUrl,
+                  avatarVersion: _avatarVersion,
+                  isUpdatingAvatar: _isUpdatingAvatar,
                   palette: palette,
-                  // 要有帳號才知道頭像存給誰，資料讀到之前不能換
-                  onTapAvatar: profile == null
+                  // 會員資料讀到且目前沒在上傳時才能更換頭像
+                  onTapAvatar: (profile == null || _isUpdatingAvatar)
                       ? null
                       : () => _changeAvatar(profile),
                 ),
@@ -366,13 +405,17 @@ class _ProfilePageState extends State<ProfilePage> {
 /// 點頭像可以更換，右下角的相機小圖示提示可以點
 class _Header extends StatelessWidget {
   final UserProfile? profile;
-  final Uint8List? avatar;
+  final String? avatarUrl;
+  final int avatarVersion;
+  final bool isUpdatingAvatar;
   final DashboardPalette palette;
   final VoidCallback? onTapAvatar;
 
   const _Header({
     required this.profile,
-    required this.avatar,
+    required this.avatarUrl,
+    required this.avatarVersion,
+    required this.isUpdatingAvatar,
     required this.palette,
     required this.onTapAvatar,
   });
@@ -385,7 +428,8 @@ class _Header extends StatelessWidget {
       size: 56,
       color: palette.primary,
     );
-    final bytes = avatar;
+    final url = avatarUrl;
+    final hasAvatar = url != null && url.isNotEmpty;
 
     return Column(
       children: [
@@ -411,16 +455,36 @@ class _Header extends StatelessWidget {
                       ),
                     ),
                     child: ClipOval(
-                      child: bytes == null
-                          ? defaultIcon
-                          : Image.memory(
-                              bytes,
-                              fit: BoxFit.cover,
-                              width: 100,
-                              height: 100,
-                              // 檔案被清掉或壞掉時退回預設圖示
-                              errorBuilder: (_, _, _) => defaultIcon,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          hasAvatar
+                              ? Image.network(
+                                  url,
+                                  key: ValueKey('$avatarVersion:$url'),
+                                  fit: BoxFit.cover,
+                                  width: 100,
+                                  height: 100,
+                                  // 圖片載入失敗時退回預設圖示
+                                  errorBuilder: (_, _, _) => defaultIcon,
+                                )
+                              : defaultIcon,
+                          if (isUpdatingAvatar)
+                            ColoredBox(
+                              color: Colors.black.withValues(alpha: 0.4),
+                              child: const Center(
+                                child: SizedBox(
+                                  width: 28,
+                                  height: 28,
+                                  child: CircularProgressIndicator(
+                                    color: Colors.white,
+                                    strokeWidth: 3,
+                                  ),
+                                ),
+                              ),
                             ),
+                        ],
+                      ),
                     ),
                   ),
                   if (onTapAvatar != null)
